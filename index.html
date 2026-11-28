@@ -1,0 +1,682 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>おなじポーズ できるかな？</title>
+<!--
+  おなじポーズ できるかな？
+  ・画面の人と おなじポーズをする / 来るものを しゃがむ・ジャンプで よける
+  ・カメラの映像は この端末の中だけで使い、保存も送信もしない
+  ・「★改造ポイント」の印のところを変えると、遊びを変えられる
+  ・?debug をつけると、カメラなしで判定を試せる（左上のボタンでポーズを入れる）
+    ?debug&speed=3 で 3倍速
+-->
+<style>
+  :root { --bg:#fff8ec; --ink:#4a3b2f; --accent:#ff7a59; --accent-dark:#d95a3c; }
+  html, body { margin:0; height:100%; background:var(--bg); overflow:hidden; color:var(--ink);
+    font-family:"Hiragino Maru Gothic ProN","Hiragino Sans","BIZ UDPGothic","Meiryo",sans-serif;
+    -webkit-user-select:none; user-select:none; touch-action:manipulation; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  #preview { position:fixed; right:16px; bottom:16px; width:34vmin; border-radius:16px;
+    transform:scaleX(-1); display:none; box-shadow:0 4px 16px rgba(0,0,0,.25); background:#000; }
+  #overlay { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center;
+    justify-content:flex-end; gap:12px; padding:0 16px calc(6vh + env(safe-area-inset-bottom)); pointer-events:none; }
+  #overlay.hidden { display:none; }
+  .btn { pointer-events:auto; font:inherit; font-weight:bold; font-size:clamp(20px,5vmin,38px);
+    padding:.45em 1.4em; border:none; border-radius:999px; background:var(--accent); color:#fff;
+    box-shadow:0 6px 0 var(--accent-dark); cursor:pointer; }
+  .btn:active { transform:translateY(4px); box-shadow:0 2px 0 var(--accent-dark); }
+  .btn.sub { background:#fff; color:var(--ink); box-shadow:0 5px 0 #d8cbb8; font-size:clamp(15px,3.4vmin,24px); }
+  .note { pointer-events:auto; font-size:clamp(12px,2.4vmin,15px); text-align:center; max-width:34em;
+    line-height:1.6; background:rgba(255,255,255,.85); border-radius:12px; padding:8px 12px; }
+  #debug { position:fixed; left:8px; top:8px; display:none; flex-wrap:wrap; gap:4px; max-width:70vw; z-index:10; }
+  #debug button { font-size:12px; padding:4px 8px; border-radius:6px; border:1px solid #aaa; background:#fff; }
+  #debug button.on { background:#ffe08a; }
+  #debug span { font-size:12px; background:#fff; padding:4px 6px; border-radius:6px; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="preview" playsinline muted></video>
+<div id="overlay">
+  <button class="btn" id="btnCam">あそぶ</button>
+  <button class="btn sub" id="btnNoCam">カメラなしで あそぶ</button>
+  <p class="note" id="note">
+    おとなの かたへ：カメラから 2〜3メートル はなれて、あしまで うつるように おいてください。<br>
+    カメラの えいぞうは この たんまつの なかだけで つかい、ほぞんも そうしんも しません。
+  </p>
+</div>
+<div id="debug"></div>
+
+<script type="module">
+// =====================================================================
+// ★改造ポイント: 遊びの長さ・判定の甘さ
+// =====================================================================
+const POSE_ROUNDS  = 3;    // ポーズまねの回数
+const DODGE_ROUNDS = 2;    // よける場面の回数
+const SHOW_SEC     = 3.2;  // お手本を見せる秒数（このあとは数字と声だけ）
+const JUDGE_SEC    = 2.5;  // 「ポーズ！」のあと待つ秒数
+const HOLD_FRAMES  = 6;    // 何コマ続けて合ったら「できた」にするか（30コマで約1秒）
+const DODGE_SEC    = 2.8;  // よけるものが画面を横切る秒数（小さいほど速い）
+const LENIENT      = 1.0;  // 判定の甘さ。1.2 などにすると甘くなる
+
+const MEDIAPIPE = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+
+const params = new URLSearchParams(location.search);
+const DEBUG = params.has("debug");
+const SPEED = Number(params.get("speed")) || 1;
+const L = LENIENT;
+
+// =====================================================================
+// 人の形: 関節の位置（0〜1 の箱の中の座標）。お手本の絵にも、debug の偽データにも使う
+//   A = 画面の左側の手足、B = 右側の手足
+// =====================================================================
+const J_KEYS = ["head","shA","shB","elA","elB","wrA","wrB","hipA","hipB","knA","knB","anA","anB"];
+// MediaPipe の骨格の番号（0=鼻, 11/12=肩, 13/14=ひじ, 15/16=手首, 23/24=腰, 25/26=ひざ, 27/28=足首）
+const LM_INDEX = { head:0, shA:11, shB:12, elA:13, elB:14, wrA:15, wrB:16, hipA:23, hipB:24, knA:25, knB:26, anA:27, anB:28 };
+
+const STAND = {
+  head:[.5,.18], shA:[.42,.32], shB:[.58,.32], elA:[.39,.45], elB:[.61,.45], wrA:[.38,.57], wrB:[.62,.57],
+  hipA:[.45,.58], hipB:[.55,.58], knA:[.45,.74], knB:[.55,.74], anA:[.45,.9], anB:[.55,.9],
+};
+const fig = (over) => ({ ...STAND, ...over });
+
+const SQUAT = {
+  head:[.5,.4], shA:[.42,.52], shB:[.58,.52], elA:[.37,.6], elB:[.63,.6], wrA:[.43,.64], wrB:[.57,.64],
+  hipA:[.44,.76], hipB:[.56,.76], knA:[.36,.72], knB:[.64,.72], anA:[.43,.9], anB:[.57,.9],
+};
+const JUMP = {
+  head:[.5,.1], shA:[.42,.24], shB:[.58,.24], elA:[.36,.14], elB:[.64,.14], wrA:[.33,.03], wrB:[.67,.03],
+  hipA:[.45,.5], hipB:[.55,.5], knA:[.42,.65], knB:[.58,.65], anA:[.44,.78], anB:[.56,.78],
+};
+
+const both = (b, ...keys) => keys.every(k => b[k]);
+const near = (a, b, d) => Math.abs(a - b) < d;
+
+// =====================================================================
+// ★改造ポイント: ポーズのお題。joints（絵）と check（判定）を1組で足す
+//   check(b) の b には b.head, b.wrA などの関節（x, y は 0〜1、y は下ほど大きい）と
+//   b.shY（肩の高さ）, b.hipY（腰の高さ）, b.sw（肩はば）, b.T（肩から腰の長さ）が入っている
+// =====================================================================
+const POSES = [
+  { id:"banzai", name:"ばんざい", say:"ばんざいの ポーズ！",
+    joints: fig({ elA:[.38,.2], elB:[.62,.2], wrA:[.36,.07], wrB:[.64,.07] }),
+    check: b => both(b,"wrA","wrB") && b.wrA.y < b.head.y && b.wrB.y < b.head.y },
+
+  { id:"hikouki", name:"ひこうき", say:"ひこうきの ポーズ！",
+    joints: fig({ elA:[.3,.32], elB:[.7,.32], wrA:[.18,.31], wrB:[.82,.31] }),
+    check: b => both(b,"wrA","wrB") && near(b.wrA.y, b.shY, .5*b.T*L) && near(b.wrB.y, b.shY, .5*b.T*L)
+                && Math.abs(b.wrA.x - b.wrB.x) > b.sw*2.2/L },
+
+  { id:"maru", name:"おおきな まる", say:"あたまの うえで おおきな まる！",
+    joints: fig({ elA:[.33,.17], elB:[.67,.17], wrA:[.47,.05], wrB:[.53,.05] }),
+    check: b => both(b,"wrA","wrB") && b.wrA.y < b.head.y && b.wrB.y < b.head.y
+                && Math.abs(b.wrA.x - b.wrB.x) < b.sw*1.3*L },
+
+  { id:"kataashi", name:"かたあし", say:"かたあしで たてるかな？",
+    joints: fig({ elA:[.33,.38], elB:[.67,.38], wrA:[.28,.44], wrB:[.72,.44], knB:[.6,.66], anB:[.6,.77] }),
+    check: b => both(b,"anA","anB") && Math.abs(b.anA.y - b.anB.y) > .3*b.T/L },
+
+  { id:"koshi", name:"こしに て", say:"こしに てを あてて、えっへん！",
+    joints: fig({ elA:[.3,.45], elB:[.7,.45], wrA:[.44,.57], wrB:[.56,.57] }),
+    check: b => both(b,"wrA","wrB","elA","elB") && b.hipY != null
+                && near(b.wrA.y, b.hipY, .4*b.T*L) && near(b.wrB.y, b.hipY, .4*b.T*L)
+                && Math.abs(b.elA.x - b.elB.x) > b.sw*1.6/L },
+];
+
+// =====================================================================
+// ★改造ポイント: よける場面。base は「たってね」で覚えた立った姿勢
+// =====================================================================
+const ACTIONS = {
+  squat: { name:"しゃがむ", warn:"くるよ〜！ しゃがんで！", yay:"しゃがめた！", joints:SQUAT, need:3, obj:"ball",
+    check: (b, base) => {
+      const kn = both(b,"knA","knB") ? (b.knA.y + b.knB.y)/2 : null;
+      // 体だけで分かる: 腰がひざの高さまで下がった
+      if (b.hipY != null && kn != null && b.ankleY != null && (kn - b.hipY) < .5*(b.ankleY - kn)*L) return true;
+      // 立った姿勢とくらべる: 頭が大きく下がった
+      return !!base && b.head.y > base.headY + .4*base.T/L;
+    } },
+  jump: { name:"ジャンプ", warn:"くるよ〜！ ジャンプ！", yay:"ぴょーん！", joints:JUMP, need:2, obj:"log",
+    check: (b, base) => {
+      if (!base || base.hipY == null) return false;
+      if (b.hipY != null && b.hipY < base.hipY - .12*base.T/L) return true;
+      return b.ankleY != null && base.ankleY != null && b.ankleY < base.ankleY - .1*base.T/L;
+    } },
+};
+
+// =====================================================================
+// カメラと骨格（MediaPipe Pose Landmarker）
+// =====================================================================
+const video = document.getElementById("preview");
+let stream = null, landmarker = null, lastVideoTime = -1;
+let bodies = [];        // いま見えている人（readBody の結果）
+let newFrame = false;   // このコマで骨格が新しくなったか
+let debugPose = "stand";
+
+async function loadModel() {
+  const { PoseLandmarker, FilesetResolver } = await import(`${MEDIAPIPE}/vision_bundle.mjs`);
+  const vision = await FilesetResolver.forVisionTasks(`${MEDIAPIPE}/wasm`);
+  const opts = (delegate) => ({ baseOptions:{ modelAssetPath:MODEL_URL, delegate }, runningMode:"VIDEO", numPoses:4 });
+  try { landmarker = await PoseLandmarker.createFromOptions(vision, opts("GPU")); }
+  catch (e) { landmarker = await PoseLandmarker.createFromOptions(vision, opts("CPU")); }
+}
+async function startCamera() {
+  stream = await navigator.mediaDevices.getUserMedia({
+    video:{ facingMode:"user", width:{ ideal:640 }, height:{ ideal:480 } }, audio:false });
+  video.srcObject = stream;
+  await video.play();
+}
+function stopCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; video.srcObject = null; bodies = [];
+}
+
+// 骨格の点の並び（33こ）から、判定に使う形に直す
+function readBody(lm) {
+  const b = { lm };
+  for (const k of J_KEYS) {
+    const p = lm[LM_INDEX[k]];
+    b[k] = p && (p.visibility == null || p.visibility > .5) ? p : null;
+  }
+  if (!b.head || !b.shA || !b.shB) return null;
+  b.shY = (b.shA.y + b.shB.y)/2;
+  b.sw = Math.abs(b.shA.x - b.shB.x) || .01;
+  if (b.hipA && b.hipB) {
+    b.hipY = (b.hipA.y + b.hipB.y)/2; b.hipX = (b.hipA.x + b.hipB.x)/2; b.T = b.hipY - b.shY;
+  } else {
+    b.hipY = null; b.hipX = (b.shA.x + b.shB.x)/2; b.T = 0;
+  }
+  if (!(b.T > 0)) b.T = b.sw*1.6;
+  b.ankleY = both(b,"anA","anB") ? Math.max(b.anA.y, b.anB.y) : null;
+  b.full = b.hipY != null && b.ankleY != null;
+  return b;
+}
+function fakeLandmarks(j) {
+  const lm = Array.from({ length:33 }, () => ({ x:.5, y:.5, z:0, visibility:0 }));
+  for (const k of J_KEYS) lm[LM_INDEX[k]] = { x:j[k][0], y:j[k][1], z:0, visibility:1 };
+  return lm;
+}
+function debugJoints(name) {
+  if (name === "stand") return STAND;
+  if (name === "squat") return SQUAT;
+  if (name === "jump") return JUMP;
+  return POSES.find(p => p.id === name)?.joints;
+}
+
+function sense() {
+  newFrame = false;
+  if (DEBUG) {
+    const j = debugJoints(debugPose);
+    bodies = j ? [readBody(fakeLandmarks(j))] : [];
+    newFrame = true;
+    return;
+  }
+  if (!landmarker || !stream || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const r = landmarker.detectForVideo(video, performance.now());
+  bodies = (r.landmarks || []).map(readBody).filter(Boolean);
+  newFrame = true;
+}
+
+// 立った姿勢を覚える（ジャンプ・しゃがみの基準）。人ごとに腰の左右の位置で見分ける
+function setBases() {
+  const list = bodies.filter(b => b.hipY != null)
+    .map(b => ({ hipX:b.hipX, hipY:b.hipY, headY:b.head.y, ankleY:b.ankleY, T:b.T }));
+  if (list.length) S.bases = list;
+}
+function baseOf(b) {
+  let best = null, d = Infinity;
+  for (const base of S.bases) { const dd = Math.abs(base.hipX - b.hipX); if (dd < d) { d = dd; best = base; } }
+  return best;
+}
+
+// =====================================================================
+// 声と音（ファイルなし。Web Speech API と Web Audio API で作る）
+// =====================================================================
+let ac = null;
+function initAudio() {
+  try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); ac.resume(); } catch (e) {}
+}
+function tone(freq, dur = .15, type = "sine", vol = .18, delay = 0, toFreq = null) {
+  if (!ac) return;
+  const t = ac.currentTime + delay, o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  if (toFreq) o.frequency.exponentialRampToValueAtTime(toFreq, t + dur);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.001, t + dur);
+  o.connect(g).connect(ac.destination); o.start(t); o.stop(t + dur + .02);
+}
+const SFX = {
+  tick:   () => tone(660, .12, "triangle"),
+  go:     () => tone(988, .3, "triangle", .22),
+  yay:    () => [523, 659, 784, 1047].forEach((f, i) => tone(f, .25, "triangle", .2, i*.09)),
+  miss:   () => { tone(440, .18, "sine", .15); tone(392, .25, "sine", .15, .16); },
+  whoosh: () => tone(500, .6, "sawtooth", .05, 0, 90),
+  pop:    () => tone(880, .1, "square", .06),
+};
+function say(text) {
+  S.lastSay = text;
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "ja-JP"; u.rate = .95; u.pitch = 1.3;
+    const v = speechSynthesis.getVoices().find(v => v.lang && v.lang.startsWith("ja"));
+    if (v) u.voice = v;
+    speechSynthesis.speak(u);
+  } catch (e) {}
+}
+
+// =====================================================================
+// ゲームの流れ
+//   title → (loading) → calib「たってね」→ [show → count → judge → yay/miss] と
+//   [warn → come → yay/miss] を交互に → end「またあしたね」
+// =====================================================================
+const S = { phase:"title", t:0, hits:0, rounds:[], ri:0, tries:0, bases:[], camera:false, wantCamera:true,
+            cap:null, bonus:false, lastSay:"", info:"" };
+window.game = S;   // debug 用に外から見えるようにしておく
+
+function shuffle(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.random()*(i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; }
+function buildRounds() {
+  const list = shuffle(POSES).slice(0, POSE_ROUNDS).map(p => ({ type:"pose", pose:p }));
+  const first = Math.random() < .5 ? "squat" : "jump";
+  for (let i = 0; i < DODGE_ROUNDS; i++) {
+    const act = i % 2 === 0 ? first : (first === "squat" ? "jump" : "squat");
+    list.splice(Math.min(list.length, 2 + i*2), 0, { type:"dodge", act:ACTIONS[act] });
+  }
+  return list;
+}
+const round = () => S.rounds[S.ri];
+
+function go(phase) {
+  S.phase = phase; S.t = 0; S.hits = 0; S.count = -1;
+  video.style.display = phase === "calib" && !DEBUG ? "block" : "none";
+  const r = round();
+  switch (phase) {
+    case "calib": say("カメラの まえに たってね"); break;
+    case "show":  say(r.pose.say + " おなじポーズ できるかな？"); break;
+    case "judge": SFX.go(); say("ポーズ！"); break;
+    case "warn":  say(r.act.warn); break;
+    case "come":  SFX.whoosh(); break;
+    case "yay":   SFX.yay(); burst(); say(S.bonus ? "みんなで できた！" : (r.type === "dodge" ? r.act.yay : "できた！")); break;
+    case "miss":  SFX.miss(); say("おしいね！ もういっかい"); break;
+    case "end":   SFX.yay(); burst(); burst(); say("ばんざい！ またあしたね"); stopCamera(); break;
+  }
+}
+function begin() { S.rounds = buildRounds(); S.ri = 0; startRound(); }
+function startRound() { S.tries = 0; S.cap = null; S.bonus = false; go(round().type === "pose" ? "show" : "warn"); }
+function next() {
+  S.ri++;
+  if (S.ri >= S.rounds.length) { go("end"); setTimeout(() => showOverlay(true), 1500); }
+  else startRound();
+}
+function success(body, bonus) {
+  S.cap = body ? bodyToJoints(body) : null;
+  S.bonus = !!bonus;
+  go("yay");
+}
+// 合わなかったとき: 1回目は「おしいね」でやり直し、2回目は失敗にしないで「できた」にする
+function timeUp() {
+  if (S.camera && S.tries === 0) { S.tries = 1; go("miss"); }
+  else success(null, false);
+}
+
+function update(dt) {
+  S.t += dt;
+  const r = round();
+  switch (S.phase) {
+    case "calib": {
+      const full = bodies.some(b => b.full);
+      if (newFrame) S.hits = full ? S.hits + 1 : Math.max(0, S.hits - 2);
+      S.info = bodies.length === 0 ? "カメラの まえに たってね"
+             : full ? "そのまま そのまま…" : "もうすこし はなれてね（あしまで うつるように）";
+      if (S.hits >= 25 || S.t > 15) { setBases(); say("オッケー！ はじめるよ"); SFX.pop(); go("ready"); }
+      break;
+    }
+    case "ready":  if (S.t > 1.6) begin(); break;
+    case "nocam":  if (S.t > 3) begin(); break;
+    case "show":   if (S.t > SHOW_SEC) go("count"); break;
+    case "count": {
+      const n = 3 - Math.floor(S.t);
+      if (n !== S.count && n >= 1) { S.count = n; SFX.tick(); say(["", "いち", "に", "さん"][n]); }
+      if (S.t >= 3) go("judge");
+      break;
+    }
+    case "judge": {
+      if (S.camera && newFrame) {
+        const ok = bodies.filter(b => r.pose.check(b));
+        S.hits = ok.length ? S.hits + 1 : Math.max(0, S.hits - 1);
+        if (S.hits >= HOLD_FRAMES) { success(ok[0], bodies.length >= 2 && ok.length === bodies.length); break; }
+      }
+      if (S.t > JUDGE_SEC) timeUp();
+      break;
+    }
+    case "warn":
+      if (S.camera && newFrame) setBases();   // よける前は立っているはずなので、基準を新しくする
+      if (S.t > 2.4) go("come");
+      break;
+    case "come": {
+      const p = S.t / DODGE_SEC;
+      if (S.camera && newFrame && p > .3) {
+        const ok = bodies.filter(b => r.act.check(b, baseOf(b)));
+        if (ok.length) { S.hits++; if (!S.capBody) S.capBody = ok[0]; }
+        if (ok.length >= 2 && ok.length === bodies.length) S.allOk = true;
+      }
+      if (S.t > DODGE_SEC) {
+        if (!S.camera || S.hits >= r.act.need) { const b = S.capBody, all = S.allOk; S.capBody = null; S.allOk = false; success(b, all); }
+        else { S.capBody = null; S.allOk = false; timeUp(); }
+      }
+      break;
+    }
+    case "yay":  if (S.t > 2.6) next(); break;
+    case "miss": if (S.t > 2) go(r.type === "pose" ? "show" : "warn"); break;
+  }
+  updateParticles(dt);
+}
+
+// =====================================================================
+// 絵
+// =====================================================================
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+let W = 0, H = 0, U = 0;
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight; U = Math.min(W, H);
+  cv.width = W*dpr; cv.height = H*dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener("resize", resize); resize();
+
+const FONT = getComputedStyle(document.body).fontFamily;
+function txt(s, x, y, size, color = "#4a3b2f", stroke = "#fff") {
+  ctx.font = `bold ${size}px ${FONT}`;
+  const w = ctx.measureText(s).width;
+  if (w > W*.92) { size *= W*.92 / w; ctx.font = `bold ${size}px ${FONT}`; }
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+  if (stroke) { ctx.lineWidth = size*.2; ctx.strokeStyle = stroke; ctx.strokeText(s, x, y); }
+  ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+
+const PAL = {
+  model: { shirt:"#ff8c5a", pants:"#5b8def", skin:"#ffd9b8", hair:"#5a3d2b" },
+  you:   { shirt:"#5ec48f", pants:"#f2b134", skin:"#ffd9b8", hair:"#5a3d2b" },
+};
+const ease = k => k < 0 ? 0 : k > 1 ? 1 : k*k*(3 - 2*k);
+function lerpJ(a, b, k) {
+  const o = {};
+  for (const key of J_KEYS) {
+    const p = a[key], q = b[key];
+    o[key] = p && q ? [p[0] + (q[0] - p[0])*k, p[1] + (q[1] - p[1])*k] : (q || p);
+  }
+  return o;
+}
+
+// 関節の座標から「丸い頭・太い手足の人」を描く
+function drawPerson(j, x0, y0, size, pal = PAL.model) {
+  const P = k => j[k] ? [x0 + j[k][0]*size, y0 + j[k][1]*size] : null;
+  const lw = size*.075;
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  const limb = (keys, color, w = lw) => {
+    const pts = keys.map(P);
+    if (!pts[0] || !pts[1]) return;
+    ctx.strokeStyle = color; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(...pts[0]);
+    for (const p of pts.slice(1)) { if (!p) break; ctx.lineTo(...p); }
+    ctx.stroke();
+  };
+  const dot = (k, r, color) => { const p = P(k); if (!p) return; ctx.fillStyle = color; ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, Math.PI*2); ctx.fill(); };
+  // あし
+  limb(["hipA","knA","anA"], pal.pants, lw*1.1); limb(["hipB","knB","anB"], pal.pants, lw*1.1);
+  dot("anA", lw*.7, "#4a3b2f"); dot("anB", lw*.7, "#4a3b2f");
+  // からだ
+  const t = ["shA","shB","hipB","hipA"].map(P);
+  if (t.every(Boolean)) {
+    ctx.fillStyle = pal.shirt; ctx.strokeStyle = pal.shirt; ctx.lineWidth = lw*.9;
+    ctx.beginPath(); ctx.moveTo(...t[0]); t.slice(1).forEach(p => ctx.lineTo(...p)); ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+  // くび
+  const h = P("head"), sa = P("shA"), sb = P("shB");
+  if (h && sa && sb) { ctx.strokeStyle = pal.skin; ctx.lineWidth = lw*.8; ctx.beginPath(); ctx.moveTo(...h); ctx.lineTo((sa[0] + sb[0])/2, (sa[1] + sb[1])/2); ctx.stroke(); }
+  // うで・て
+  limb(["shA","elA","wrA"], pal.shirt); limb(["shB","elB","wrB"], pal.shirt);
+  dot("wrA", lw*.65, pal.skin); dot("wrB", lw*.65, pal.skin);
+  // あたまと かお
+  if (h) {
+    const r = size*.085;
+    ctx.fillStyle = pal.skin; ctx.beginPath(); ctx.arc(h[0], h[1], r, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = pal.hair; ctx.beginPath(); ctx.arc(h[0], h[1], r, Math.PI*1.05, Math.PI*1.95); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#4a3b2f";
+    ctx.beginPath(); ctx.arc(h[0] - r*.35, h[1] + r*.05, r*.11, 0, Math.PI*2); ctx.arc(h[0] + r*.35, h[1] + r*.05, r*.11, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = "#4a3b2f"; ctx.lineWidth = r*.12; ctx.beginPath(); ctx.arc(h[0], h[1] + r*.25, r*.3, Math.PI*.15, Math.PI*.85); ctx.stroke();
+    ctx.fillStyle = "rgba(255,120,120,.45)";
+    ctx.beginPath(); ctx.arc(h[0] - r*.6, h[1] + r*.35, r*.16, 0, Math.PI*2); ctx.arc(h[0] + r*.6, h[1] + r*.35, r*.16, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+// カメラで取れた骨格を、絵の人の形（0〜1 の箱）に直す。鏡のように左右を反転する
+function bodyToJoints(b) {
+  const ar = DEBUG ? 1 : (video.videoWidth || 640) / (video.videoHeight || 480);
+  const pts = {};
+  for (const k of J_KEYS) if (b[k]) pts[k] = [(1 - b[k].x)*ar, b[k].y];
+  const xs = Object.values(pts).map(p => p[0]), ys = Object.values(pts).map(p => p[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const sc = .72 / Math.max(maxX - minX, maxY - minY, .01), cx = (minX + maxX)/2, cy = (minY + maxY)/2;
+  const j = {};
+  for (const k in pts) j[k] = [.5 + (pts[k][0] - cx)*sc, .5 + (pts[k][1] - cy)*sc];
+  return j;
+}
+
+// 花火
+let particles = [];
+function burst() {
+  const colors = ["#ff7a59","#ffd23f","#5ec48f","#5b8def","#ff8fd1"];
+  for (let n = 0; n < 3; n++) {
+    const x = W*(.15 + Math.random()*.7), y = H*(.15 + Math.random()*.35), c = colors[Math.random()*colors.length | 0];
+    for (let i = 0; i < 36; i++) {
+      const a = Math.random()*Math.PI*2, s = U*(.15 + Math.random()*.35);
+      particles.push({ x, y, vx:Math.cos(a)*s, vy:Math.sin(a)*s, life:1.2 + Math.random()*.5, c });
+    }
+  }
+}
+function updateParticles(dt) {
+  for (const p of particles) { p.x += p.vx*dt; p.y += p.vy*dt; p.vy += U*.5*dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+}
+function drawParticles() {
+  for (const p of particles) { ctx.globalAlpha = Math.min(1, p.life); ctx.fillStyle = p.c; ctx.beginPath(); ctx.arc(p.x, p.y, U*.012, 0, Math.PI*2); ctx.fill(); }
+  ctx.globalAlpha = 1;
+}
+
+function bg(dark) {
+  ctx.fillStyle = dark ? "#2d2440" : "#fff8ec"; ctx.fillRect(0, 0, W, H);
+  if (!dark) {
+    ctx.fillStyle = "#ffe9c7";
+    for (let i = 0; i < 6; i++) { ctx.beginPath(); ctx.arc(W*(i/5), H*.95, U*.18, 0, Math.PI*2); ctx.fill(); }
+  }
+}
+// 見えている人数（おとな向けの小さな表示）
+function peopleInfo(dark) {
+  if (!S.camera || S.phase === "title" || S.phase === "end") return;
+  const s = bodies.length ? `${bodies.length}にん みえてるよ` : "だれも みえないよ";
+  ctx.font = `bold ${U*.032}px ${FONT}`; ctx.textAlign = "left"; ctx.textBaseline = "top";
+  ctx.fillStyle = dark ? "rgba(255,255,255,.6)" : "rgba(74,59,47,.6)"; ctx.fillText(s, 16, H - U*.032 - 16);
+}
+
+// お手本の人を真ん中に描く
+function drawModel(j, cy = H*.58, scale = 1, pal) {
+  const size = Math.min(W*.9, H*.6)*scale;
+  drawPerson(j, W/2 - size/2, cy - size/2, size, pal);
+}
+
+function draw() {
+  const r = round();
+  switch (S.phase) {
+    case "title": {
+      bg(false);
+      const k = (Math.sin(performance.now()/400) + 1)/2;
+      const size = Math.min(W*.6, H*.36);   // 下のボタンと重ならない大きさ
+      drawPerson(lerpJ(STAND, POSES[0].joints, ease(k)), W/2 - size/2, H*.15, size);
+      txt("おなじポーズ できるかな？", W/2, H*.09, U*.08, "#ff7a59");
+      break;
+    }
+    case "loading": bg(false); txt("じゅんび ちゅう…", W/2, H*.45, U*.07); break;
+    case "nocam":   bg(false); txt("カメラなしで あそぶよ", W/2, H*.42, U*.07); txt("がめんの ひとと いっしょに うごいてね", W/2, H*.55, U*.045); break;
+    case "calib": {
+      bg(false);
+      txt(S.info, W/2, H*.12, U*.065);
+      drawModel(STAND, H*.56, .85);
+      const w = Math.min(W*.6, 400), p = Math.min(1, S.hits/25);
+      ctx.fillStyle = "#eee0cc"; ctx.fillRect(W/2 - w/2, H*.92, w, 12);
+      ctx.fillStyle = "#5ec48f"; ctx.fillRect(W/2 - w/2, H*.92, w*p, 12);
+      break;
+    }
+    case "ready": bg(false); txt("オッケー！ はじめるよ", W/2, H*.45, U*.08, "#ff7a59"); break;
+    case "show": {
+      bg(false);
+      txt(r.pose.name, W/2, H*.1, U*.1, "#ff7a59");
+      txt("おなじポーズ できるかな？", W/2, H*.2, U*.05);
+      const k = ease((S.t - .3)/.7);
+      drawModel(lerpJ(STAND, r.pose.joints, k), H*.6, .95);
+      break;
+    }
+    case "count": {
+      bg(true);
+      const size = U*.22;   // 小さな お手本（思い出す用）
+      ctx.globalAlpha = .35; drawPerson(r.pose.joints, W/2 - size/2, H*.04, size); ctx.globalAlpha = 1;
+      const n = Math.max(1, 3 - Math.floor(S.t)), f = S.t % 1;
+      txt(String(n), W/2, H*.58, U*(.42 - f*.12), "#ffd23f", null);
+      break;
+    }
+    case "judge": {
+      bg(true);
+      txt("ポーズ！", W/2, H*.45, U*(.16 + Math.sin(S.t*8)*.01), "#ffd23f", null);
+      const p = Math.min(1, S.hits/HOLD_FRAMES), rad = U*.08;
+      ctx.lineWidth = U*.02; ctx.strokeStyle = "rgba(255,255,255,.15)";
+      ctx.beginPath(); ctx.arc(W/2, H*.72, rad, 0, Math.PI*2); ctx.stroke();
+      ctx.strokeStyle = "#5ec48f"; ctx.beginPath(); ctx.arc(W/2, H*.72, rad, -Math.PI/2, -Math.PI/2 + Math.PI*2*p); ctx.stroke();
+      break;
+    }
+    case "warn": case "come": drawDodge(r); break;
+    case "yay": {
+      bg(false);
+      const msg = S.bonus ? "みんなで できた！" : r.type === "dodge" ? r.act.yay : "できた！";
+      txt(msg, W/2, H*.12, U*.11, "#ff7a59");
+      const bounce = Math.abs(Math.sin(S.t*6))*H*.02;
+      if (S.cap) { txt("いまの ポーズ", W/2, H*.24, U*.04); drawModel(S.cap, H*.6 - bounce, .85, PAL.you); }
+      else drawModel(r.type === "pose" ? r.pose.joints : r.act.joints, H*.6 - bounce, .85);
+      break;
+    }
+    case "miss": bg(false); txt("おしいね！", W/2, H*.4, U*.11, "#ff7a59"); txt("もういっかい", W/2, H*.55, U*.07); break;
+    case "end": {
+      bg(false);
+      txt("ばんざい！", W/2, H*.1, U*.11, "#ff7a59");
+      txt("またあしたね", W/2, H*.21, U*.07);
+      const k = (Math.sin(S.t*4) + 1)/2;
+      drawModel(lerpJ(POSES[0].joints, fig({ elA:[.36,.18], elB:[.64,.18], wrA:[.3,.1], wrB:[.7,.1] }), k), H*.55, .7);
+      if (S.t > 1.2 && S.t < 3) burst.last !== Math.floor(S.t) && (burst.last = Math.floor(S.t), burst());
+      break;
+    }
+  }
+  drawParticles();
+  peopleInfo(S.phase === "count" || S.phase === "judge");
+  if (DEBUG) debugStatus();
+}
+
+// よける場面: 左にお手本の人、右からボール（しゃがむ）か ぼう（ジャンプ）が来る
+function drawDodge(r) {
+  bg(false);
+  const ground = H*.84, size = Math.min(W*.6, H*.55), px = W*.3;
+  ctx.fillStyle = "#cdeac0"; ctx.fillRect(0, ground, W, H - ground);
+  const p = S.phase === "come" ? S.t / DODGE_SEC : 0;
+  const ox = S.phase === "come" ? W*(1.1 - p*1.25) : W*.9;
+  // 近づいたら お手本の人が しゃがむ / とぶ
+  const c = S.phase === "come" ? ease(1 - Math.abs(ox - px)/(size*.6)) : 0;
+  drawPerson(lerpJ(STAND, r.act.joints, c), px - size/2, ground - size*.9, size);
+  if (r.act.obj === "ball") {
+    const rad = size*.09, y = ground - size*(.9 - .2);
+    ctx.fillStyle = "#ff5d5d"; ctx.beginPath(); ctx.arc(ox, y, rad, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = rad*.25; ctx.beginPath(); ctx.arc(ox, y, rad*.6, S.t*6, S.t*6 + Math.PI); ctx.stroke();
+  } else {
+    const w = size*.28, h = size*.07;
+    ctx.fillStyle = "#a0673c"; ctx.fillRect(ox - w/2, ground - h, w, h);
+    ctx.fillStyle = "#d9a36b"; ctx.beginPath(); ctx.ellipse(ox - w/2, ground - h/2, h*.35, h/2, 0, 0, Math.PI*2); ctx.fill();
+  }
+  if (S.phase === "warn") {
+    txt(r.act.warn, W/2, H*.12, U*.075, "#ff7a59");
+    if (Math.floor(S.t*3) % 2 === 0) txt("→", W*.9, H*.3, U*.1, "#ff7a59");
+  } else {
+    txt(r.act.name + "！", W/2, H*.12, U*.09, "#ff7a59");
+  }
+}
+
+// =====================================================================
+// はじめる・おわる
+// =====================================================================
+const overlay = document.getElementById("overlay");
+const btnCam = document.getElementById("btnCam"), btnNoCam = document.getElementById("btnNoCam");
+function showOverlay(again) {
+  btnCam.textContent = again ? "もういっかい" : "あそぶ";
+  document.getElementById("note").style.display = again ? "none" : "";
+  btnNoCam.style.display = again ? "none" : "";
+  overlay.classList.remove("hidden");
+}
+async function start(useCamera) {
+  overlay.classList.add("hidden");
+  initAudio();
+  say("はじめるよ");   // スマホでは、最初の声はボタンを押したときに出す必要がある
+  S.wantCamera = useCamera; S.bases = []; particles = [];
+  if (DEBUG) { S.camera = true; go("calib"); return; }
+  if (!useCamera) { S.camera = false; go("nocam"); return; }
+  go("loading");
+  try {
+    await Promise.all([startCamera(), landmarker ? null : loadModel()]);
+    S.camera = true; go("calib");
+  } catch (e) {
+    console.warn("カメラか骨格のモデルが使えませんでした", e);
+    stopCamera(); S.camera = false; go("nocam");
+  }
+}
+btnCam.addEventListener("click", () => start(btnCam.textContent === "あそぶ" ? true : S.wantCamera));
+btnNoCam.addEventListener("click", () => start(false));
+
+// debug: 左上のボタンで偽の骨格を入れる
+function debugStatus() {
+  const el = document.getElementById("debugStatus");
+  if (el) el.textContent = `${S.phase} t=${S.t.toFixed(1)} hits=${S.hits} round=${S.ri + 1}/${S.rounds.length || "-"} ${round() ? (round().pose?.id || round().act.name) : ""}`;
+}
+if (DEBUG) {
+  const box = document.getElementById("debug"); box.style.display = "flex";
+  const names = ["stand", ...POSES.map(p => p.id), "squat", "jump", "none"];
+  for (const n of names) {
+    const b = document.createElement("button"); b.textContent = n; b.dataset.pose = n;
+    b.onclick = () => { debugPose = n; box.querySelectorAll("button").forEach(x => x.classList.toggle("on", x.dataset.pose === n)); };
+    if (n === "stand") b.classList.add("on");
+    box.appendChild(b);
+  }
+  const st = document.createElement("span"); st.id = "debugStatus"; box.appendChild(st);
+  window.setDebugPose = n => { debugPose = n; };
+  // 場面を直接見る: jump("show", 1.5) のように、場面と秒数を指定する
+  window.jumpTo = (phase, t = 0, ri = S.ri) => {
+    overlay.classList.add("hidden"); S.camera = true;
+    if (!S.rounds.length) S.rounds = buildRounds();
+    S.ri = ri; go(phase); S.t = t;
+  };
+  window.checkAll = () => {   // それぞれの お手本の絵が、自分の判定に合うか
+    const out = {};
+    for (const p of POSES) out[p.id] = Object.fromEntries(POSES.map(q => [q.id, q.check(readBody(fakeLandmarks(p.joints)))]));
+    const base = (() => { const b = readBody(fakeLandmarks(STAND)); return { hipX:b.hipX, hipY:b.hipY, headY:b.head.y, ankleY:b.ankleY, T:b.T }; })();
+    for (const [name, j] of [["stand", STAND], ["squat", SQUAT], ["jump", JUMP]])
+      out["act:" + name] = { squat:ACTIONS.squat.check(readBody(fakeLandmarks(j)), base), jump:ACTIONS.jump.check(readBody(fakeLandmarks(j)), base),
+                             ...Object.fromEntries(POSES.map(q => [q.id, q.check(readBody(fakeLandmarks(j)))])) };
+    return out;
+  };
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(.05, (now - last)/1000)*SPEED; last = now;
+  sense(); update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
