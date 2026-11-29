@@ -414,7 +414,7 @@ function update(dt) {
       break;
     }
     case "ready":  if (S.t > READY_SEC) begin(); break;
-    case "nocam":  if (S.t > NOCAM_SEC) begin(); break;
+    case "nocam":  if (S.t > NOCAM_SEC + (S.camFailed ? 1 : 0)) begin(); break;
     case "show":   if (S.t > LV.show) go("count"); break;
     case "count": {
       // 3・2・1 を COUNT_SEC ごとに。音は時間ぴったり、声は少し速めに
@@ -601,7 +601,11 @@ function draw() {
       break;
     }
     case "loading": drawLoading(); break;
-    case "nocam":   bg(false); txt("カメラなしで あそぶよ", W/2, H*.42, U*.07); txt("がめんの ひとと いっしょに うごいてね", W/2, H*.55, U*.045); break;
+    case "nocam":
+      bg(false);
+      if (S.camFailed) txt("カメラが つかえなかったよ", W/2, H*.3, U*.045, "#c0563c");
+      txt("カメラなしで あそぶよ", W/2, H*.42, U*.07); txt("がめんの ひとと いっしょに うごいてね", W/2, H*.55, U*.045);
+      break;
     case "calib": {
       bg(false);
       txt(S.info, W/2, H*.12, U*.065);
@@ -688,7 +692,8 @@ function drawDodge(r) {
   const ox = S.phase === "come" ? W*(1.1 - p*1.25) : W*.9;
   // 近づいたら お手本の人が しゃがむ / とぶ
   const c = S.phase === "come" ? ease(1 - Math.abs(ox - px)/(size*.6)) : 0;
-  drawPerson(lerpJ(STAND, r.act.joints, c), px - size/2, ground - size*.9, size);
+  const lift = r.act.obj === "log" ? size*.12*c : 0;   // ジャンプは ぼうより高く とぶ
+  drawPerson(lerpJ(STAND, r.act.joints, c), px - size/2, ground - size*.9 - lift, size);
   if (r.act.obj === "ball") {
     const rad = size*.09, y = ground - size*(.9 - .2);
     ctx.fillStyle = "#ff5d5d"; ctx.beginPath(); ctx.arc(ox, y, rad, 0, Math.PI*2); ctx.fill();
@@ -700,7 +705,7 @@ function drawDodge(r) {
   }
   if (S.phase === "warn") {
     txt(r.act.warn, W/2, H*.12, U*.075, "#ff7a59");
-    if (Math.floor(S.t*3) % 2 === 0) txt("→", W*.9, H*.3, U*.1, "#ff7a59");
+    if (Math.floor(S.t*3) % 2 === 0) txt("←", W*.9, H*.3, U*.1, "#ff7a59");   // 右から 左へ くる
   } else {
     txt(r.act.name + "！", W/2, H*.12, U*.09, "#ff7a59");
   }
@@ -737,7 +742,7 @@ async function start(useCamera) {
   initAudio();
   say("はじめるよ");   // スマホでは、最初の声はボタンを押したときに出す必要がある
   LV = LEVELS[levelId]; L = LV.lenient;
-  S.wantCamera = useCamera; S.bases = []; particles = [];
+  S.wantCamera = useCamera; S.bases = []; particles = []; S.camFailed = false;
   const token = S.token = (S.token || 0) + 1;   // 「カメラなしで はじめる」を押したら、あとから来た準備の結果は使わない
   if (DEBUG) { S.camera = true; go("calib"); return; }
   if (!useCamera) { S.camera = false; go("nocam"); return; }
@@ -752,7 +757,7 @@ async function start(useCamera) {
     console.warn("カメラか骨格のモデルが使えませんでした", e);
     if (token !== S.token) return;
     skipBtn.style.display = "none";
-    stopCamera(); S.camera = false; go("nocam");
+    stopCamera(); S.camera = false; S.camFailed = true; go("nocam");
   }
 }
 skipBtn.addEventListener("click", () => {
@@ -785,8 +790,9 @@ if (DEBUG) {
   window.jumpTo = (phase, t = 0, ri = S.ri) => {
     overlay.classList.add("hidden"); S.camera = true;
     if (!S.rounds.length) S.rounds = buildRounds();
-    S.ri = ri; go(phase); S.t = t;
+    S.ri = ri; go(phase); S.t = t; draw();
   };
+  window.redraw = () => { draw(); return S.phase; };
   window.checkAll = () => {   // それぞれの お手本の絵が、自分の判定に合うか
     const out = {};
     for (const p of POSES) out[p.id] = Object.fromEntries(POSES.map(q => [q.id, q.check(readBody(fakeLandmarks(p.joints)))]));
